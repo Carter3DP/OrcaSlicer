@@ -20,6 +20,8 @@ TEST_CASE("Drawing G-code repeats directed moves at the planned Z without joinin
                                    {"min_layer_height", "0.08"}, {"max_layer_height", "0.3"},
                                    {"nozzle_diameter", "0.4"}, {"printable_height", "100"},
                                    {"printable_area", "0x0,200x0,200x200,0x200"},
+                                   {"gcode_flavor", "marlin"}, {"use_relative_e_distances", "1"},
+                                   {"before_layer_change_gcode", "G92 E0"}, {"layer_change_gcode", ""},
                                    {"machine_start_gcode", ""}, {"machine_end_gcode", ""},
                                    {"wipe", "0"}, {"retraction_length", "0"}, {"skirt_loops", "2"}, {"wall_loops", "3"}});
     const Polylines strokes{{Point::new_scale(60, 20), Point::new_scale(30, 20), Point::new_scale(30, 40)},

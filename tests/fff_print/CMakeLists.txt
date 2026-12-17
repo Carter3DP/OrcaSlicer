@@ -57,3 +57,12 @@ set_property(TARGET ${_TEST_NAME}_tests PROPERTY FOLDER "tests")
 orcaslicer_copy_test_dlls()
 
 orcaslicer_discover_tests(${_TEST_NAME}_tests)
+
+# The portable workflow can check drawing export without compiling every FFF test.
+# These cases are still registered once, through the full suite above.
+add_executable(drawing_tests EXCLUDE_FROM_ALL
+    fff_print_tests.cpp
+    test_drawing.cpp
+    test_drawing_export.cpp
+)
+target_link_libraries(drawing_tests PRIVATE test_common libslic3r Catch2::Catch2WithMain)

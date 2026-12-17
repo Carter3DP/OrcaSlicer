@@ -45,12 +45,22 @@ jobs:
       valid-cache: false
       build-deps-only: true
 
-  portable:
+  windows:
+    name: ${{ matrix.task }}
     needs: [cache, dependencies]
     if: >-
       !cancelled() && needs.cache.result == 'success' &&
       (needs.cache.outputs.hit == 'true' || needs.dependencies.result == 'success')
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [portable, drawing-tests]
     runs-on: windows-latest
+    env:
+      CACHE_PREFIX: drawing-windows-x64-clang-${{ matrix.task }}-
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_DEPEND: '1'
+      CCACHE_SLOPPINESS: include_file_mtime,include_file_ctime
     steps:
       - uses: actions/checkout@v7
         with:
@@ -64,25 +74,75 @@ jobs:
         with:
           cmakeVersion: '~4.3.0'
       - uses: microsoft/setup-msbuild@v3
-      - name: Build and stage OrcaSlicer
+
+      # build_win.bat --cache configures both clang-cl launchers for Ninja.
+      - name: Install ccache
+        id: ccache
+        continue-on-error: true
+        uses: hendrikmuhs/ccache-action@v1.2.24
+        with:
+          max-size: ${{ matrix.task == 'portable' && '3G' || '1G' }}
+          restore: false
+          save: false
+          job-summary: ''
+      - name: Restore compiled objects
+        if: steps.ccache.outcome == 'success'
+        uses: actions/cache/restore@v6
+        continue-on-error: true
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ env.CACHE_PREFIX }}${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ env.CACHE_PREFIX }}
+
+      - name: Build ${{ matrix.task }}
+        id: build
         run: |
           $deps = "$env:GITHUB_WORKSPACE/deps/build".Replace('\', '/')
-          .\build_win.bat -s --tests -i --arch x64 --build-dir build --deps-dir $deps -l -x
+          $flags = if ('${{ matrix.task }}' -eq 'portable') {
+            @('-i')
+          } else {
+            @('--tests', '--slicer-target', 'drawing_tests', '--no-gettext')
+          }
+          $flags = @($flags)
+          if ('${{ steps.ccache.outcome }}' -eq 'success') {
+            ccache -z
+            $flags += @('--cache', 'ccache')
+          }
+          .\build_win.bat -s --arch x64 --build-dir build --deps-dir $deps -l -x @flags
+
       - name: Run drawing and G-code tests
-        run: .\build\tests\fff_print\Release\fff_print_tests.exe '[Drawing]'
+        if: matrix.task == 'drawing-tests'
+        run: .\build\tests\fff_print\Release\drawing_tests.exe '[Drawing]' --warn NoAssertions
+
       - name: Prepare printer presets
+        if: matrix.task == 'portable'
         shell: cmd
         run: scripts\build_preset_cache.bat build "build\OrcaSlicer\resources\profiles"
       - name: Check portable files
+        if: matrix.task == 'portable'
         working-directory: build/OrcaSlicer
         run: |
           foreach ($file in 'orca-slicer.exe', '*.dll', 'resources/profiles/*.opc') {
             if (!(Test-Path $file -PathType Leaf)) { throw "Missing $file" }
           }
       - name: Upload portable ZIP
+        if: matrix.task == 'portable'
         uses: actions/upload-artifact@v7
         with:
           name: OrcaSlicer-Drawing-Windows-x64-portable
           path: build/OrcaSlicer/
           if-no-files-found: error
           retention-days: 30
+
+      # Retain work even when a test fails. Cache outages must not block the ZIP.
+      - name: Compiler cache statistics
+        if: "!cancelled() && steps.ccache.outcome == 'success'"
+        continue-on-error: true
+        run: ccache -s
+      - name: Save compiled objects
+        if: "!cancelled() && steps.ccache.outcome == 'success' && steps.build.outcome == 'success'"
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ env.CACHE_PREFIX }}${{ github.run_id }}-${{ github.run_attempt }}
