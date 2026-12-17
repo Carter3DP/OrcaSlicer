@@ -3,6 +3,7 @@
 #include "BoundingBox.hpp"
 #include "ClipperUtils.hpp"
 #include "Config.hpp"
+#include "Emboss.hpp"
 #include "ExtrusionEntity.hpp"
 #include "ExtrusionEntityCollection.hpp"
 #include "Flow.hpp"
@@ -21,12 +22,66 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 namespace Slic3r::Drawing {
+
+bool edit_point(Polyline &line, size_t index, std::optional<Point> replacement)
+{
+    auto &points = line.points;
+    if (points.size() < 2 || index >= points.size())
+        return false;
+    const bool closed = points.front() == points.back();
+    if (closed && index == points.size() - 1)
+        index = 0;
+    const size_t count = points.size() - size_t(closed);
+    if (replacement) {
+        if ((index > 0 && points[index - 1] == *replacement) ||
+            (index + 1 < points.size() && points[index + 1] == *replacement) ||
+            (closed && index == 0 && points[count - 1] == *replacement))
+            return false;
+        points[index] = *replacement;
+    } else {
+        if (count <= (closed ? 3u : 2u))
+            return false;
+        if ((closed || (index > 0 && index + 1 < count)) && points[(index + count - 1) % count] == points[(index + 1) % count])
+            return false;
+        points.erase(points.begin() + index);
+    }
+    if (closed)
+        points.back() = points.front();
+    return true;
+}
+
+bool insert_point(Polyline &line, size_t before, const Point &point)
+{
+    auto &points = line.points;
+    if (before == 0 || before >= points.size() || points[before - 1] == point || points[before] == point)
+        return false;
+    points.insert(points.begin() + before, point);
+    return true;
+}
+
+TriangleMesh plate_mesh(const Polylines &strokes, double width, double height)
+{
+    if (strokes.empty() || !std::isfinite(width) || !std::isfinite(height) || width <= 0. || height <= 0.)
+        throw std::invalid_argument(_u8L("The drawing needs strokes, a positive line width and a positive height."));
+
+    // Offset the strokes as lines so closed contours stay hollow. Union their
+    // footprints before extrusion to avoid internal faces at crossings.
+    const auto footprint = union_ex(offset(strokes, float(scale_(0.5 * width)), jtRound, scale_(0.01), etOpenRound));
+    if (footprint.empty())
+        throw std::invalid_argument(_u8L("The drawing is too small to make a model."));
+    Emboss::ProjectScale projection(std::make_unique<Emboss::ProjectZ>(scale_(height)), SCALING_FACTOR);
+    TriangleMesh mesh(Emboss::polygons2model(footprint, projection));
+    if (mesh.empty() || !mesh.stats().manifold() || mesh.volume() <= 0.)
+        throw std::invalid_argument(_u8L("Could not make a closed drawing mesh. Check the line width and intersections."));
+    return mesh;
+}
 
 Polyline rectangle(const Point &start, const Point &opposite)
 {

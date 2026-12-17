@@ -3,6 +3,7 @@
 #include "libslic3r/Point.hpp"
 #include "libslic3r/Polyline.hpp"
 #include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/libslic3r.h"
 #include "test_utils.hpp"
 
@@ -11,6 +12,7 @@
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <array>
 #include <cstddef>
+#include <stdexcept>
 #include <vector>
 
 using namespace Slic3r;
@@ -60,4 +62,21 @@ TEST_CASE("Drawing G-code repeats directed moves at the planned Z without joinin
     for (size_t i = 0; i < expected.size(); ++i)
         for (size_t j = 0; j < expected[i].size(); ++j)
             CHECK_THAT(actual[i][j], Catch::Matchers::WithinAbs(expected[i][j], 0.001));
+}
+
+TEST_CASE("A drawing becomes a raised wall on the plate with an open center and no travel material", "[Drawing]")
+{
+    const auto p = [](double x, double y) { return Point::new_scale(x, y); };
+    const Polylines paths{Drawing::rectangle(p(-20,10), p(0,20)), {p(10,10), p(20,10)}};
+    auto mesh = Drawing::plate_mesh(paths, 1., 7.5);
+    REQUIRE(!mesh.empty());
+    CHECK(mesh.stats().manifold());
+    const auto box = mesh.bounding_box();
+    CHECK_THAT(box.min.x(), Catch::Matchers::WithinAbs(-20.5, 0.02));
+    CHECK_THAT(box.max.x(), Catch::Matchers::WithinAbs(20.5, 0.02));
+    CHECK_THAT(box.min.z(), Catch::Matchers::WithinAbs(0., 0.001));
+    CHECK_THAT(box.max.z(), Catch::Matchers::WithinAbs(7.5, 0.001));
+    // 60 mm of rectangular wall, 10 mm of line, rounded corners and caps.
+    CHECK_THAT(mesh.volume(), Catch::Matchers::WithinAbs(70.57 * 7.5, 1.));
+    CHECK_THROWS_AS(Drawing::plate_mesh(paths, 0., 7.5), std::invalid_argument);
 }

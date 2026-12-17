@@ -3,6 +3,11 @@
 #include "GUI.hpp"
 #include "GUI_App.hpp"
 #include "GUI_Utils.hpp"
+#include "GUI_ObjectList.hpp"
+#include "MainFrame.hpp"
+#include "PartPlate.hpp"
+#include "Plater.hpp"
+#include "Selection.hpp"
 #include "I18N.hpp"
 #include "Widgets/Button.hpp"
 #include "Widgets/DialogButtons.hpp"
@@ -12,6 +17,10 @@
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/Config.hpp"
 #include "libslic3r/Drawing.hpp"
+#include "libslic3r/Flow.hpp"
+#include "libslic3r/Line.hpp"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/Polyline.hpp"
@@ -38,7 +47,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <deque>
 #include <exception>
+#include <map>
+#include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -52,7 +64,7 @@ class DrawingDialog final : public DPIDialog
     const Polygon bed;
     const BoundingBox bounds;
     const std::vector<BedExcludeRegion> exclusions;
-    enum class Tool { Freehand, Line, Polyline, Rectangle, Circle, Ellipse, Zoom };
+    enum class Tool { Freehand, Line, Polyline, Rectangle, Circle, Ellipse, Zoom, Edit };
     Tool tool = Tool::Freehand;
     std::vector<::Button *> tools;
     wxStaticText *hint;
@@ -64,7 +76,42 @@ class DrawingDialog final : public DPIDialog
         Polyline raw;
         bool freehand;
     };
-    std::vector<Stroke> originals;
+    using Sketch = std::vector<Stroke>;
+    Sketch originals;
+    std::deque<Sketch> undo, redo;
+    struct Vertex { size_t stroke, point; };
+    std::optional<Vertex> selected;
+    std::optional<Polyline> before_drag;
+    wxPoint drag_start;
+    ::TextInput *point_x;
+    ::TextInput *point_y;
+    ::Button *apply_point;
+    ::Button *remove_point;
+    ::Button *remove_stroke;
+
+    // A mesh is immutable while in use by Prepare. A replaced or deleted mesh
+    // cannot accidentally give its edit data to another object with the same name.
+    struct SavedDrawing {
+        Sketch raw;
+        int smoothing;
+        double height;
+        Vec2d center;
+    };
+    using MeshKey = std::weak_ptr<const TriangleMesh>;
+    static auto &drawings()
+    {
+        static std::map<MeshKey, SavedDrawing, std::owner_less<MeshKey>> data;
+        for (auto it = data.begin(); it != data.end(); ) {
+            if (it->first.expired())
+                it = data.erase(it);
+            else
+                ++it;
+        }
+        return data;
+    }
+    int object_index = -1;
+    MeshKey original_mesh;
+    Polygons other_objects;
     Polylines strokes; // The same processed centerlines feed both previews and G-code.
     Polyline pending;
     std::optional<Point> hover;
@@ -155,12 +202,17 @@ class DrawingDialog final : public DPIDialog
             summary->SetLabel(_L("Height outside printer or layer limits."));
             summary->Wrap(FromDIP(205));
         }
-        const bool editing = tool == Tool::Polyline && !pending.points.empty();
-        buttons->GetButtonFromIndex(0)->Enable(editing || !strokes.empty());
-        const Polyline *last = editing ? &pending : (originals.empty() ? nullptr : &originals.back().raw);
-        buttons->GetButtonFromIndex(1)->Enable(last && last->points.size() > 2 && last->first_point() != last->last_point());
-        buttons->GetButtonFromIndex(2)->Enable(editing || !strokes.empty());
-        buttons->GetButtonFromIndex(3)->Enable((!strokes.empty() || pending.points.size() > 1) && plan.has_value());
+        const bool editing = tool == Tool::Polyline && !pending.empty();
+        buttons->GetButtonFromIndex(0)->Enable(editing || !undo.empty());
+        buttons->GetButtonFromIndex(1)->Enable(!editing && !redo.empty());
+        const Polyline *last = editing ? &pending : (originals.empty() ? nullptr :
+                               &originals[selected ? selected->stroke : originals.size() - 1].raw);
+        buttons->GetButtonFromIndex(2)->Enable(last && last->size() > 2 && last->first_point() != last->last_point());
+        buttons->GetButtonFromIndex(3)->Enable(editing || !strokes.empty());
+        const bool ready = (!strokes.empty() || pending.size() > 1) && plan.has_value() && !before_drag;
+        buttons->GetButtonFromIndex(4)->Enable(ready);
+        buttons->GetButtonFromIndex(5)->Enable(ready);
+        show_point();
         canvas->Refresh();
         preview->Refresh();
     }
@@ -173,10 +225,170 @@ class DrawingDialog final : public DPIDialog
     void rebuild()
     {
         smooth_label->SetLabel(wxString::Format("%d%%", smoothing->GetValue()));
-        for (size_t i = 0; i < originals.size(); ++i)
-            if (originals[i].freehand)
-                strokes[i] = processed(originals[i]);
+        strokes.clear();
+        for (const Stroke &s : originals)
+            strokes.push_back(processed(s));
         update();
+    }
+
+    void remember()
+    {
+        if (undo.size() >= 32)
+            undo.pop_front();
+        undo.push_back(originals);
+        if (before_drag)
+            undo.back()[selected->stroke].raw = *before_drag;
+        redo.clear();
+    }
+
+    void history(bool forward)
+    {
+        if (before_drag || canvas->HasCapture())
+            return;
+        if (!pending.empty()) {
+            if (!forward) {
+                pending.points.pop_back();
+                hover.reset();
+                update();
+            }
+            return;
+        }
+        auto &from = forward ? redo : undo;
+        auto &to = forward ? undo : redo;
+        if (from.empty())
+            return;
+        selected.reset();
+        to.push_back(std::move(originals));
+        originals = std::move(from.back());
+        from.pop_back();
+        rebuild();
+    }
+
+    void show_point()
+    {
+        const bool active = selected.has_value();
+        point_x->Enable(active);
+        point_y->Enable(active);
+        apply_point->Enable(active);
+        remove_stroke->Enable(active);
+        remove_point->Enable(false);
+        if (!active) {
+            point_x->GetTextCtrl()->ChangeValue("");
+            point_y->GetTextCtrl()->ChangeValue("");
+            return;
+        }
+        const Polyline &line = originals[selected->stroke].raw;
+        const Point &p = line.points[selected->point];
+        point_x->GetTextCtrl()->ChangeValue(wxString::FromDouble(unscale_(p.x()), 4));
+        point_y->GetTextCtrl()->ChangeValue(wxString::FromDouble(unscale_(p.y()), 4));
+        remove_point->Enable(line.size() > (line.first_point() == line.last_point() ? 4u : 2u));
+    }
+
+    void change_point(bool erase)
+    {
+        if (!selected || before_drag)
+            return;
+        std::optional<Point> value;
+        if (!erase) {
+            double x, y;
+            if (!point_x->GetTextCtrl()->GetValue().ToDouble(&x) || !point_y->GetTextCtrl()->GetValue().ToDouble(&y) ||
+                !std::isfinite(x) || !std::isfinite(y) || x < unscale_(bounds.min.x()) || x > unscale_(bounds.max.x()) ||
+                y < unscale_(bounds.min.y()) || y > unscale_(bounds.max.y()) || !bed.contains(Point::new_scale(x, y))) {
+                show_error(this, _L("Enter X and Y coordinates inside the printable area."));
+                return;
+            }
+            value = Point::new_scale(x, y);
+        }
+        const size_t s = selected->stroke;
+        Polyline line = originals[s].raw;
+        if (!Drawing::edit_point(line, selected->point, value)) {
+            show_error(this, _L("This edit would collapse a segment or leave too few points. You can delete the whole stroke instead."));
+            return;
+        }
+        remember();
+        originals[s].raw = std::move(line);
+        strokes[s] = processed(originals[s]);
+        if (erase)
+            selected.reset();
+        update();
+    }
+
+    // Hit-test the editable source points, including the closing edge. The
+    // tolerance stays constant in screen pixels as the zoom changes.
+    void pick_point(const Point &p, bool allow_insert)
+    {
+        selected.reset();
+        const double radius = FromDIP(7) / scale();
+        double nearest = radius;
+        for (size_t s = 0; s < originals.size(); ++s) {
+            const Points &pts = originals[s].raw.points;
+            const size_t count = pts.size() - size_t(pts.front() == pts.back());
+            for (size_t i = 0; i < count; ++i) {
+                const double distance = pts[i].distance_to(p);
+                if (distance <= nearest) {
+                    nearest = distance;
+                    selected = Vertex{s, i};
+                }
+            }
+        }
+        if (!allow_insert || selected)
+            return;
+
+        Point projection;
+        for (size_t s = 0; s < originals.size(); ++s) {
+            const Points &pts = originals[s].raw.points;
+            for (size_t i = 1; i < pts.size(); ++i) {
+                const Point q = p.projection_onto(Line(pts[i - 1], pts[i]));
+                const double distance = q.distance_to(p);
+                if (distance <= nearest && q != pts[i - 1] && q != pts[i]) {
+                    nearest = distance;
+                    projection = q;
+                    selected = Vertex{s, i};
+                }
+            }
+        }
+        if (selected) {
+            auto &line = originals[selected->stroke].raw;
+            before_drag = line;
+            Drawing::insert_point(line, selected->point, projection);
+            strokes[selected->stroke] = processed(originals[selected->stroke]);
+        }
+    }
+
+    void edit_mouse(wxMouseEvent &event, const Point &p)
+    {
+        if (before_drag) {
+            if (event.RightDown() || (!event.LeftIsDown() && !event.LeftUp())) {
+                cancel_stroke();
+                return;
+            }
+            const size_t s = selected->stroke;
+            Polyline &line = originals[s].raw;
+            const wxPoint delta = event.GetPosition() - drag_start;
+            if ((std::abs(delta.x) + std::abs(delta.y) >= FromDIP(2)) && bed.contains(p) &&
+                Drawing::edit_point(line, selected->point, p))
+                strokes[s] = processed(originals[s]);
+            if (event.LeftUp()) {
+                if (line.points != before_drag->points)
+                    remember();
+                before_drag.reset();
+                release();
+            }
+            update();
+        } else if (event.LeftDown() || event.RightDown()) {
+            canvas->SetFocus();
+            pick_point(p, event.LeftDown());
+            if (selected && event.LeftDown()) {
+                if (!before_drag)
+                    before_drag = originals[selected->stroke].raw;
+                drag_start = event.GetPosition();
+                if (!canvas->HasCapture())
+                    canvas->CaptureMouse();
+            }
+            update();
+            if (selected && event.RightDown() && remove_point->IsEnabled())
+                change_point(true);
+        }
     }
 
     void release()
@@ -188,6 +400,13 @@ class DrawingDialog final : public DPIDialog
 
     void cancel_stroke()
     {
+        if (before_drag) {
+            const size_t s = selected->stroke;
+            originals[s].raw = std::move(*before_drag);
+            strokes[s] = processed(originals[s]);
+            before_drag.reset();
+            selected.reset();
+        }
         pending = Polyline();
         hover.reset();
         release();
@@ -197,6 +416,7 @@ class DrawingDialog final : public DPIDialog
     void finish_stroke()
     {
         if (pending.points.size() > 1) {
+            remember();
             originals.push_back({std::move(pending), tool == Tool::Freehand});
             strokes.push_back(processed(originals.back()));
         }
@@ -208,6 +428,7 @@ class DrawingDialog final : public DPIDialog
         if (tool != next && tool == Tool::Polyline)
             finish_stroke();
         tool = next;
+        selected.reset();
         for (size_t i = 0; i < tools.size(); ++i) {
             tools[i]->SetStyle(Tool(i) == tool ? ButtonStyle::Confirm : ButtonStyle::Regular, ButtonType::Window);
             tools[i]->Refresh();
@@ -220,8 +441,10 @@ class DrawingDialog final : public DPIDialog
         case Tool::Rectangle: hint->SetLabel(_L("Drag between opposite corners.")); break;
         case Tool::Circle:    hint->SetLabel(_L("Drag from the center to the starting point on the circle.")); break;
         case Tool::Ellipse:   hint->SetLabel(_L("Drag from the center to a corner of the bounding box.")); break;
+        case Tool::Edit:      hint->SetLabel(_L("Drag a point to move it. Click a segment to insert a point. Right-click a point to delete it.")); break;
         case Tool::Zoom:      hint->SetLabel(_L("Click to zoom in, right-click to zoom out, or drag to pan.")); break;
         }
+        update();
         Layout();
     }
 
@@ -256,6 +479,12 @@ class DrawingDialog final : public DPIDialog
             pan_start = mouse;
             pan_center = center;
             canvas->CaptureMouse();
+            return;
+        }
+        if (tool == Tool::Edit) {
+            const Point p = sample(mouse);
+            position->SetLabel(wxString::Format("X %.2f   Y %.2f mm", unscale_(p.x()), unscale_(p.y())));
+            edit_mouse(event, p);
             return;
         }
         if (event.RightDown()) {
@@ -324,6 +553,8 @@ class DrawingDialog final : public DPIDialog
         };
         dc.SetPen(wxPen(StateColor::darkModeColorFor(wxColour("#929CA4"))));
         polygon(bed, wxColour("#F1F5F7"));
+        for (const auto &hull : other_objects)
+            polygon(hull, wxColour("#D5DFE4"));
         for (const auto &region : exclusions)
             polygon(region.polygon, wxColour("#FFD9D2"));
 
@@ -354,6 +585,26 @@ class DrawingDialog final : public DPIDialog
         };
         for (const auto &line : strokes)
             draw(line);
+        if (tool == Tool::Edit) {
+            const wxColour accent = StateColor::darkModeColorFor(wxColour("#D86821"));
+            for (const Stroke &stroke : originals) {
+                const Points &pts = stroke.raw.points;
+                if (stroke.freehand && smoothing->GetValue() > 0) {
+                    dc.SetPen(wxPen(accent, FromDIP(1), wxPENSTYLE_SHORT_DASH));
+                    for (size_t i = 1; i < pts.size(); ++i)
+                        dc.DrawLine(screen(pts[i - 1]), screen(pts[i]));
+                }
+                dc.SetPen(wxPen(ink, FromDIP(1)));
+                dc.SetBrush(wxBrush(canvas->GetBackgroundColour()));
+                for (const Point &p : pts)
+                    dc.DrawCircle(screen(p), FromDIP(3));
+            }
+            if (selected) {
+                dc.SetPen(wxPen(accent));
+                dc.SetBrush(wxBrush(accent));
+                dc.DrawCircle(screen(originals[selected->stroke].raw.points[selected->point]), FromDIP(5));
+            }
+        }
         if (!pending.points.empty())
             draw(pending);
         if (hover && !pending.points.empty()) {
@@ -393,6 +644,124 @@ class DrawingDialog final : public DPIDialog
         }
     }
 
+    // Resolve the selection only for an unmodified, single-instance drawing.
+    // Do not discard paint, per-layer edits or a 3D transformation on update.
+    ModelObject *editable(int index) const
+    {
+        auto *plater = wxGetApp().plater();
+        auto &objects = plater->model().objects;
+        if (index < 0 || size_t(index) >= objects.size() ||
+            !plater->get_partplate_list().get_curr_plate()->contain_instance(index, 0))
+            return nullptr;
+        ModelObject *obj = objects[index];
+        if (obj->instances.size() != 1 || obj->volumes.size() != 1 || obj->has_custom_layering() ||
+            obj->volumes.front()->is_any_painted() ||
+            !obj->instances.front()->get_matrix().linear().isIdentity(1e-8) ||
+            !obj->volumes.front()->get_matrix().linear().isIdentity(1e-8))
+            return nullptr;
+        return obj;
+    }
+
+    Vec2d local_center(const ModelObject &obj) const
+    {
+        const Vec3d origin = wxGetApp().plater()->get_partplate_list().get_curr_plate()->get_origin();
+        return (obj.instances.front()->get_offset() + obj.volumes.front()->get_offset() - origin).head<2>();
+    }
+
+    void restore_selected()
+    {
+        const int index = wxGetApp().plater()->get_selection().get_object_idx();
+        ModelObject *obj = editable(index);
+        if (!obj)
+            return;
+        auto &data = drawings();
+        auto found = data.find(obj->volumes.front()->mesh_ptr());
+        if (found == data.end())
+            return;
+        object_index = index;
+        original_mesh = found->first;
+        const SavedDrawing &saved = found->second;
+        originals = saved.raw;
+        const Vec2d shift = local_center(*obj) - saved.center;
+        for (Stroke &stroke : originals)
+            stroke.raw.translate(Point::new_scale(shift));
+        smoothing->SetValue(saved.smoothing);
+        height->GetTextCtrl()->ChangeValue(wxString::FromDouble(saved.height, 6));
+    }
+
+    void show_plate_objects()
+    {
+        auto *plater = wxGetApp().plater();
+        auto *plate = plater->get_partplate_list().get_curr_plate();
+        const auto &objects = plater->model().objects;
+        const Vec3d origin = plate->get_origin();
+        for (size_t i = 0; i < objects.size(); ++i) {
+            if (int(i) == object_index)
+                continue;
+            for (size_t j = 0; j < objects[i]->instances.size(); ++j) {
+                if (!plate->contain_instance(int(i), int(j)))
+                    continue;
+                Polygon hull = objects[i]->convex_hull_2d(objects[i]->instances[j]->get_matrix());
+                if (hull.points.size() < 3)
+                    continue;
+                hull.translate(Point::new_scale(-origin.x(), -origin.y()));
+                other_objects.push_back(std::move(hull));
+            }
+        }
+    }
+
+    void place()
+    {
+        auto *plater = wxGetApp().plater();
+        auto *plate = plater->get_partplate_list().get_curr_plate();
+        if (plate->is_locked() || plater->only_gcode_mode() || plater->using_exported_file() || !plater->can_add_model() ||
+            plater->is_slicing_any()) {
+            show_error(this, _L("Choose an unlocked plate in Prepare before adding a drawing."));
+            return;
+        }
+        try {
+            const double width = Flow::extrusion_width("outer_wall_line_width", config);
+            Polygons excluded;
+            for (const auto &region : exclusions)
+                excluded.push_back(region.polygon);
+            // A mesh contains no travel segments. Check only its actual walls.
+            for (const Polyline &stroke : strokes)
+                Drawing::check_bounds(bed, excluded, {stroke}, width, false);
+            TriangleMesh mesh = Drawing::plate_mesh(strokes, width, target());
+            const Vec3d origin = plate->get_origin();
+            mesh.translate(float(origin.x()), float(origin.y()), 0.f);
+            ModelObject *obj = nullptr;
+            if (object_index == -1) {
+                Plater::TakeSnapshot snapshot(plater, _u8L("Add drawing to plate"));
+                wxGetApp().obj_list()->load_mesh_object(mesh, _L("Drawing"), false);
+                obj = plater->model().objects.back();
+            } else {
+                obj = editable(object_index);
+                if (!obj || obj->volumes.front()->mesh_ptr() != original_mesh.lock()) {
+                    show_error(this, _L("The selected drawing has changed. Reopen Drawing mode to edit it."));
+                    return;
+                }
+                Plater::TakeSnapshot snapshot(plater, _u8L("Update drawing on plate"));
+                const Vec3d location = mesh.bounding_box().center();
+                mesh.translate(-float(location.x()), -float(location.y()), -float(location.z()));
+                ModelVolume *volume = obj->volumes.front();
+                volume->set_mesh(std::move(mesh));
+                volume->set_new_unique_id();
+                volume->set_offset(Vec3d::Zero());
+                volume->calculate_convex_hull();
+                volume->invalidate_convex_hull_2d();
+                obj->instances.front()->set_offset(location);
+                plater->changed_object(*obj);
+                Slic3r::save_object_mesh(*obj);
+            }
+            drawings()[obj->volumes.front()->mesh_ptr()] = {originals, smoothing->GetValue(), target(), local_center(*obj)};
+        } catch (const std::exception &e) {
+            show_error(this, from_u8(e.what()));
+            return;
+        }
+        EndModal(wxID_OK);
+    }
+
     void save()
     {
         wxFileDialog file(this, _L("Export drawing"), wxEmptyString, "Drawing.gcode", _L("G-code files (*.gcode)|*.gcode"),
@@ -412,6 +781,8 @@ class DrawingDialog final : public DPIDialog
     void on_dpi_changed(const wxRect &) override
     {
         height->Rescale();
+        point_x->Rescale();
+        point_y->Rescale();
         for (auto *button : tools)
             button->Rescale();
         canvas->SetMinSize(FromDIP(wxSize(370, 370)));
@@ -450,7 +821,7 @@ public:
             return button;
         };
         for (const auto &label : {_L("Freehand"), _L("Line"), _L("Polyline"), _L("Rectangle"),
-                                  _L("Circle"), _L("Ellipse"), _L("Zoom")}) {
+                                  _L("Circle"), _L("Ellipse"), _L("Zoom"), _L("Edit points")}) {
             const auto next = Tool(tools.size());
             auto *button = add_button(label);
             tools.push_back(button);
@@ -491,11 +862,26 @@ public:
         canvas->Bind(wxEVT_MOUSE_CAPTURE_LOST, [this](wxMouseCaptureLostEvent &) { cancel_stroke(); });
         Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent &e) { cancel_stroke(); e.Skip(); });
         Bind(wxEVT_CHAR_HOOK, [this](wxKeyEvent &e) {
-            if (e.GetKeyCode() == WXK_ESCAPE && (!pending.points.empty() || canvas->HasCapture()))
+            const auto *focus = wxWindow::FindFocus();
+            const bool xy = focus == point_x->GetTextCtrl() || focus == point_y->GetTextCtrl();
+            const bool text = xy || focus == height->GetTextCtrl();
+            const int key = e.GetKeyCode();
+            const bool enter = key == WXK_RETURN || key == WXK_NUMPAD_ENTER;
+            if (key == WXK_ESCAPE && (!pending.empty() || canvas->HasCapture()))
                 cancel_stroke();
-            else if (tool == Tool::Polyline && !pending.points.empty() && wxWindow::FindFocus() != height->GetTextCtrl() &&
-                     (e.GetKeyCode() == WXK_RETURN || e.GetKeyCode() == WXK_NUMPAD_ENTER))
+            else if (key == WXK_ESCAPE && selected) {
+                selected.reset();
+                update();
+            } else if (enter && xy)
+                change_point(false);
+            else if (text)
+                e.Skip();
+            else if (tool == Tool::Polyline && !pending.empty() && enter)
                 finish_stroke();
+            else if (selected && (key == WXK_DELETE || key == WXK_BACK))
+                change_point(true);
+            else if (e.CmdDown() && (key == 'Z' || key == 'Y'))
+                history(key == 'Y' || e.ShiftDown());
             else
                 e.Skip();
         });
@@ -525,50 +911,84 @@ public:
         row->Add(canvas, 1, wxEXPAND | wxRIGHT, gap);
         row->Add(column, 0, wxEXPAND);
         root->Add(row, 1, wxEXPAND | wxALL, gap);
-        auto *note = new wxStaticText(this, wxID_ANY, _L("Exports only this drawing with filament 1. Your current plate stays unchanged."));
-        note->Wrap(FromDIP(585));
-        root->Add(note, 0, wxLEFT | wxRIGHT, gap);
-        buttons = new DialogButtons(this, {L("Undo stroke"), L("Close stroke"), L("Clear"), L("Export G-code"), "Cancel"},
-                                    _L("Export G-code"), 3);
-        buttons->GetButtonFromIndex(0)->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) {
-            if (tool == Tool::Polyline && !pending.points.empty()) {
-                pending.points.pop_back();
-                hover.reset();
-                update();
-            } else if (!originals.empty()) {
-                originals.pop_back();
-                strokes.pop_back();
-                update();
-            }
+        auto *edit_row = new wxBoxSizer(wxHORIZONTAL);
+        auto input = [&](const wxString &axis) {
+            auto *field = new ::TextInput(this, "", axis, "", wxDefaultPosition, FromDIP(wxSize(114, 28)));
+            edit_row->Add(field, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(6));
+            return field;
+        };
+        point_x = input(_L("X (mm)"));
+        point_y = input(_L("Y (mm)"));
+        auto edit_button = [&](const wxString &label) {
+            auto *button = new ::Button(this, label);
+            button->SetStyle(ButtonStyle::Regular, ButtonType::Window);
+            edit_row->Add(button, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(8));
+            return button;
+        };
+        apply_point = edit_button(_L("Apply XY"));
+        remove_point = edit_button(_L("Delete point"));
+        remove_stroke = edit_button(_L("Delete stroke"));
+        apply_point->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { change_point(false); });
+        remove_point->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { change_point(true); });
+        remove_stroke->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) {
+            if (!selected || before_drag)
+                return;
+            remember();
+            originals.erase(originals.begin() + selected->stroke);
+            selected.reset();
+            rebuild();
         });
-        buttons->GetButtonFromIndex(1)->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) {
-            if (tool == Tool::Polyline && !pending.points.empty())
+        root->Add(edit_row, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, gap);
+
+        restore_selected();
+        show_plate_objects();
+        auto *note = new wxStaticText(this, wxID_ANY, _L("Slice Plate plans the model's walls. Export G-code preserves stroke order for this drawing only."));
+        note->Wrap(FromDIP(760));
+        root->Add(note, 0, wxLEFT | wxRIGHT, gap);
+        const wxString action = object_index < 0 ? L("Add to plate") : L("Update on plate");
+        buttons = new DialogButtons(this, {L("Undo"), L("Redo"), L("Close stroke"), L("Clear"), L("Export G-code"), action, "Cancel"},
+                                    _L(action), 4);
+        buttons->GetButtonFromIndex(0)->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { history(false); });
+        buttons->GetButtonFromIndex(1)->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { history(true); });
+        buttons->GetButtonFromIndex(2)->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) {
+            if (tool == Tool::Polyline && !pending.empty())
                 finish_stroke();
             if (!originals.empty()) {
-                auto &line = originals.back().raw;
+                remember();
+                const size_t index = selected ? selected->stroke : originals.size() - 1;
+                auto &line = originals[index].raw;
                 const Point start = line.first_point();
                 line.append(start);
-                strokes.back() = processed(originals.back());
+                strokes[index] = processed(originals[index]);
                 update();
             }
         });
-        buttons->GetButtonFromIndex(2)->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) {
+        buttons->GetButtonFromIndex(3)->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) {
+            if (!originals.empty())
+                remember();
+            selected.reset();
             originals.clear();
             strokes.clear();
             cancel_stroke();
         });
-        buttons->GetButtonFromIndex(3)->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) {
+        buttons->GetButtonFromIndex(4)->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) {
             if (tool == Tool::Polyline)
                 finish_stroke();
             if (!strokes.empty())
                 save();
         });
+        buttons->GetButtonFromIndex(5)->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) {
+            if (tool == Tool::Polyline)
+                finish_stroke();
+            if (!strokes.empty())
+                place();
+        });
         buttons->GetCANCEL()->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { cancel_stroke(); EndModal(wxID_CANCEL); });
         height->GetTextCtrl()->Bind(wxEVT_TEXT, [this](wxCommandEvent &e) { update(); e.Skip(); });
         root->Add(buttons, 0, wxEXPAND);
-        select_tool(Tool::Freehand);
+        rebuild();
+        select_tool(object_index < 0 ? Tool::Freehand : Tool::Edit);
         SetSizerAndFit(root);
-        update();
         wxGetApp().UpdateDlgDarkUI(this);
         CentreOnParent();
     }
@@ -585,7 +1005,8 @@ void show_drawing_dialog(wxWindow *parent)
         show_error(parent, _L("Drawing mode needs a valid bed and a single nozzle on a non-belt printer."));
         return;
     }
-    DrawingDialog(parent, config).ShowModal();
+    if (DrawingDialog(parent, config).ShowModal() == wxID_OK && wxGetApp().mainframe)
+        wxGetApp().mainframe->select_tab(TAB_ID_PREPARE);
 }
 
 } // namespace Slic3r::GUI

@@ -127,3 +127,27 @@ TEST_CASE("Freehand smoothing softens corners without moving endpoints or losing
     const Polyline jitter{p(0, 0), p(1, 0.03), p(2, -0.02), p(3, 0)};
     CHECK(Drawing::smooth_freehand(jitter, 100).points.size() == 2);
 }
+
+TEST_CASE("Editing a drawing point preserves connected ends and rejects collapsed segments", "[Drawing]")
+{
+    const auto p = [](double x, double y) { return Point::new_scale(x, y); };
+    Polyline line{p(0,0), p(3,0)};
+    CHECK_FALSE(Drawing::edit_point(line, 1, std::nullopt));
+    CHECK_FALSE(Drawing::edit_point(line, 1, p(0,0)));
+    REQUIRE(Drawing::insert_point(line, 1, p(1,0)));
+    REQUIRE(Drawing::edit_point(line, 1, p(1,1)));
+    CHECK(line.points[1] == p(1,1));
+    REQUIRE(Drawing::edit_point(line, 1, std::nullopt));
+    CHECK(line.first_point() == p(0,0));
+    CHECK(line.last_point() == p(3,0));
+    Polyline loop = Drawing::rectangle(p(0,0), p(8,5));
+    REQUIRE(Drawing::edit_point(loop, 0, p(1,1)));
+    CHECK(loop.last_point() == p(1,1));
+    REQUIRE(Drawing::insert_point(loop, 4, p(0,2)));
+    CHECK(loop.points[4] == p(0,2));
+    REQUIRE(Drawing::edit_point(loop, 0, std::nullopt));
+    CHECK(loop.first_point() == p(8,0));
+    CHECK(loop.last_point() == loop.first_point());
+    CHECK_FALSE(Drawing::insert_point(loop, 1, loop.first_point()));
+    CHECK_FALSE(Drawing::edit_point(loop, 100, p(2,2)));
+}

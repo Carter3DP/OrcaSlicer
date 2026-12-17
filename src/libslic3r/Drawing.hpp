@@ -4,6 +4,7 @@
 #include "Polyline.hpp"
 #include "Polygon.hpp"
 
+#include <cstddef>
 #include <optional>
 #include <string>
 
@@ -11,6 +12,7 @@ namespace Slic3r {
 class DynamicPrintConfig;
 class ExtrusionEntityCollection;
 class Flow;
+class TriangleMesh;
 
 namespace Drawing {
 
@@ -18,6 +20,10 @@ Polyline rectangle(const Point &start, const Point &opposite);
 // A circle starts at the rim point. An ellipse uses the dragged box's half-axes.
 Polyline oval(const Point &center, const Point &handle, bool circle);
 Polyline smooth_freehand(const Polyline &raw, int percent);
+// Closed strokes share a single editable vertex at the seam. No replacement deletes it.
+bool edit_point(Polyline &line, size_t index, std::optional<Point> replacement);
+bool insert_point(Polyline &line, size_t before, const Point &point);
+TriangleMesh plate_mesh(const Polylines &strokes, double width, double height);
 
 struct Layers {
     int    count;
