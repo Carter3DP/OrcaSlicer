@@ -1,3 +1,4 @@
+#include "Drawing.hpp"
 #include "ExPolygon.hpp"
 #include "Config.hpp"
 #include "Exception.hpp"
@@ -1119,6 +1120,10 @@ void PrintObject::simplify_extrusion_path()
         BOOST_LOG_TRIVIAL(debug) << "Simplify infill extrusion path of object in parallel - end";
         this->set_done(posSimplifyInfill);
     }
+
+    // Replace only drawing walls after ordinary path simplification. No arc
+    // fitting or simplification may remove user vertices.
+    Drawing::apply_plate_paths(*this);
 
     if (this->set_started(posSimplifySupportPath)) {
         m_print->set_status(75, L("Optimizing toolpath"));

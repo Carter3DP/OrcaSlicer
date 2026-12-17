@@ -7,12 +7,15 @@
 #include <cstddef>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace Slic3r {
 class DynamicPrintConfig;
 class ExtrusionEntityCollection;
 class Flow;
 class TriangleMesh;
+class ModelVolume;
+class PrintObject;
 
 namespace Drawing {
 
@@ -24,6 +27,23 @@ Polyline smooth_freehand(const Polyline &raw, int percent);
 bool edit_point(Polyline &line, size_t index, std::optional<Point> replacement);
 bool insert_point(Polyline &line, size_t before, const Point &point);
 TriangleMesh plate_mesh(const Polylines &strokes, double width, double height);
+
+struct Stroke {
+    Polyline raw;
+    bool freehand;
+};
+
+struct Recipe {
+    std::vector<Stroke> raw;
+    int smoothing;
+    double height;
+    Vec2d center = Vec2d::Zero();
+    Polylines paths() const;
+};
+
+void store_recipe(ModelVolume &volume, const Recipe &recipe, const Vec2d &center);
+std::optional<Recipe> load_recipe(const ModelVolume &volume);
+void apply_plate_paths(PrintObject &job);
 
 struct Layers {
     int    count;

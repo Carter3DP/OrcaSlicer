@@ -1026,6 +1026,8 @@ PrintConfigDef::PrintConfigDef()
     assign_printer_technology_to_unknown(this->options, ptFFF);
     this->init_sla_params();
     assign_printer_technology_to_unknown(this->options, ptSLA);
+    // Optional volume-only 3MF data. Append after existing option IDs.
+    this->add("orca_drawing_v1", coString)->set_default_value(new ConfigOptionString());
 }
 
 void PrintConfigDef::init_common_params()

@@ -6,7 +6,11 @@
 #include "Emboss.hpp"
 #include "ExtrusionEntity.hpp"
 #include "ExtrusionEntityCollection.hpp"
+#include "Exception.hpp"
 #include "Flow.hpp"
+#include <iomanip>
+#include <locale>
+#include <sstream>
 #include "I18N.hpp"
 #include "Layer.hpp"
 #include "Model.hpp"
@@ -29,6 +33,108 @@
 #include <utility>
 
 namespace Slic3r::Drawing {
+
+// The regular volume configuration travels through project 3MF, undo and copies.
+// Store original samples in scaled integers so turning smoothing off is lossless.
+static constexpr const char *recipe_key = "orca_drawing_v1";
+
+Polylines Recipe::paths() const
+{
+    Polylines result;
+    for (const Stroke &stroke : raw)
+        result.push_back(stroke.freehand ? smooth_freehand(stroke.raw, smoothing) : stroke.raw);
+    return result;
+}
+
+void store_recipe(ModelVolume &volume, const Recipe &recipe, const Vec2d &center)
+{
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << std::setprecision(17) << recipe.height << ' ' << recipe.smoothing << ' '
+        << center.x() << ' ' << center.y() << ' ' << recipe.raw.size();
+    for (const Stroke &stroke : recipe.raw) {
+        out << ' ' << stroke.freehand << ' ' << stroke.raw.size();
+        for (const Point &p : stroke.raw.points)
+            out << ' ' << p.x() << ' ' << p.y();
+    }
+    volume.config.set_key_value(recipe_key, new ConfigOptionString(out.str()));
+}
+
+std::optional<Recipe> load_recipe(const ModelVolume &volume)
+{
+    if (!volume.config.has(recipe_key))
+        return std::nullopt;
+    const auto &value = volume.config.get().opt_string(recipe_key);
+    if (value.empty())
+        return std::nullopt;
+    std::istringstream in(value);
+    in.imbue(std::locale::classic());
+    Recipe recipe;
+    size_t count, remaining = 1000000;
+    if (!(in >> recipe.height >> recipe.smoothing >> recipe.center.x() >> recipe.center.y() >> count) ||
+        !std::isfinite(recipe.height) || recipe.height <= 0. || recipe.height > 1000000. ||
+        recipe.smoothing < 0 || recipe.smoothing > 100 || !recipe.center.allFinite() ||
+        recipe.center.cwiseAbs().maxCoeff() > 1000000. || count == 0 || count > remaining / 2)
+        return std::nullopt;
+    for (size_t i = 0; i < count; ++i) {
+        Stroke stroke;
+        size_t n;
+        if (!(in >> stroke.freehand >> n) || n < 2 || n > remaining)
+            return std::nullopt;
+        remaining -= n;
+        for (size_t j = 0; j < n; ++j) {
+            Point p;
+            if (!(in >> p.x() >> p.y()) || p.cast<double>().cwiseAbs().maxCoeff() > scale_(1000000.) ||
+                (j && stroke.raw.last_point() == p))
+                return std::nullopt;
+            stroke.raw.points.push_back(p);
+        }
+        recipe.raw.push_back(std::move(stroke));
+    }
+    in >> std::ws;
+    if (!in.eof())
+        return std::nullopt;
+    return recipe;
+}
+
+void apply_plate_paths(PrintObject &job)
+{
+    const auto &volumes = job.model_object()->volumes;
+    for (const ModelVolume *volume : volumes) {
+        if (!volume->config.has(recipe_key) || volume->config.get().opt_string(recipe_key).empty())
+            continue;
+        const auto recipe = load_recipe(*volume);
+        if (!recipe)
+            throw SlicingError(_u8L("Invalid drawing data in the project."));
+        const Transform3d tr = job.trafo_centered() * volume->get_matrix();
+        if (volumes.size() != 1 || !volume->is_model_part() || volume->is_any_painted() ||
+            std::abs(tr.linear()(2,0)) > 1e-7 || std::abs(tr.linear()(2,1)) > 1e-7 ||
+            std::abs(tr.linear()(0,2)) > 1e-7 || std::abs(tr.linear()(1,2)) > 1e-7 ||
+            job.print()->config().belt_printer.value || job.print()->config().spiral_mode.value)
+            throw SlicingError(_u8L("Keep drawings upright, unpainted and separate, with spiral and belt modes off."));
+
+        Polylines paths = recipe->paths();
+        const Point origin = Point::new_scale(recipe->center);
+        for (auto &line : paths)
+            line.translate(-origin);
+        // Project files are untrusted. Never extrude a stored path outside the actual mesh.
+        if (!diff_pl(paths, volume->mesh().horizontal_projection()).empty())
+            throw SlicingError(_u8L("The drawing no longer fits its mesh. Update it in Drawing mode."));
+        for (auto &line : paths)
+            for (Point &p : line.points) {
+                const Vec3d q = tr * Vec3d(unscale_(p.x()), unscale_(p.y()), 0.);
+                p = Point::new_scale(q.x(), q.y());
+            }
+        for (Layer *layer : job.layers()) {
+            if (layer->region_count() != 1)
+                throw SlicingError(_u8L("Drawing mode needs one print region per layer."));
+            LayerRegion &region = *layer->get_region(0);
+            region.fills.clear();
+            region.perimeters.clear();
+            region.perimeters.append(make_paths(paths, Point(0, 0), region.flow(frExternalPerimeter)));
+        }
+    }
+}
 
 bool edit_point(Polyline &line, size_t index, std::optional<Point> replacement)
 {

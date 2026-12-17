@@ -49,7 +49,6 @@
 #include <cmath>
 #include <deque>
 #include <exception>
-#include <map>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -72,10 +71,7 @@ class DrawingDialog final : public DPIDialog
     wxStaticText *smooth_label;
     wxSlider *smoothing;
 
-    struct Stroke {
-        Polyline raw;
-        bool freehand;
-    };
+    using Stroke = Drawing::Stroke;
     using Sketch = std::vector<Stroke>;
     Sketch originals;
     std::deque<Sketch> undo, redo;
@@ -89,26 +85,7 @@ class DrawingDialog final : public DPIDialog
     ::Button *remove_point;
     ::Button *remove_stroke;
 
-    // A mesh is immutable while in use by Prepare. A replaced or deleted mesh
-    // cannot accidentally give its edit data to another object with the same name.
-    struct SavedDrawing {
-        Sketch raw;
-        int smoothing;
-        double height;
-        Vec2d center;
-    };
     using MeshKey = std::weak_ptr<const TriangleMesh>;
-    static auto &drawings()
-    {
-        static std::map<MeshKey, SavedDrawing, std::owner_less<MeshKey>> data;
-        for (auto it = data.begin(); it != data.end(); ) {
-            if (it->first.expired())
-                it = data.erase(it);
-            else
-                ++it;
-        }
-        return data;
-    }
     int object_index = -1;
     MeshKey original_mesh;
     Polygons other_objects;
@@ -674,13 +651,13 @@ class DrawingDialog final : public DPIDialog
         ModelObject *obj = editable(index);
         if (!obj)
             return;
-        auto &data = drawings();
-        auto found = data.find(obj->volumes.front()->mesh_ptr());
-        if (found == data.end())
+        auto *volume = obj->volumes.front();
+        auto recipe = Drawing::load_recipe(*volume);
+        if (!recipe)
             return;
         object_index = index;
-        original_mesh = found->first;
-        const SavedDrawing &saved = found->second;
+        original_mesh = volume->mesh_ptr();
+        const auto &saved = *recipe;
         originals = saved.raw;
         const Vec2d shift = local_center(*obj) - saved.center;
         for (Stroke &stroke : originals)
@@ -731,10 +708,14 @@ class DrawingDialog final : public DPIDialog
             const Vec3d origin = plate->get_origin();
             mesh.translate(float(origin.x()), float(origin.y()), 0.f);
             ModelObject *obj = nullptr;
+            const Drawing::Recipe recipe{originals, smoothing->GetValue(), target()};
             if (object_index == -1) {
                 Plater::TakeSnapshot snapshot(plater, _u8L("Add drawing to plate"));
                 wxGetApp().obj_list()->load_mesh_object(mesh, _L("Drawing"), false);
                 obj = plater->model().objects.back();
+                Drawing::store_recipe(*obj->volumes.front(), recipe, local_center(*obj));
+                plater->changed_object(*obj);
+                Slic3r::save_object_mesh(*obj);
             } else {
                 obj = editable(object_index);
                 if (!obj || obj->volumes.front()->mesh_ptr() != original_mesh.lock()) {
@@ -751,10 +732,10 @@ class DrawingDialog final : public DPIDialog
                 volume->calculate_convex_hull();
                 volume->invalidate_convex_hull_2d();
                 obj->instances.front()->set_offset(location);
+                Drawing::store_recipe(*volume, recipe, local_center(*obj));
                 plater->changed_object(*obj);
                 Slic3r::save_object_mesh(*obj);
             }
-            drawings()[obj->volumes.front()->mesh_ptr()] = {originals, smoothing->GetValue(), target(), local_center(*obj)};
         } catch (const std::exception &e) {
             show_error(this, from_u8(e.what()));
             return;
@@ -942,7 +923,7 @@ public:
 
         restore_selected();
         show_plate_objects();
-        auto *note = new wxStaticText(this, wxID_ANY, _L("Slice Plate plans the model's walls. Export G-code preserves stroke order for this drawing only."));
+        auto *note = new wxStaticText(this, wxID_ANY, _L("Slice Plate follows the drawing in stroke order. Save the project as 3MF to keep the editable points."));
         note->Wrap(FromDIP(760));
         root->Add(note, 0, wxLEFT | wxRIGHT, gap);
         const wxString action = object_index < 0 ? L("Add to plate") : L("Update on plate");
