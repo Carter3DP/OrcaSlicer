@@ -14,6 +14,11 @@ class Flow;
 
 namespace Drawing {
 
+Polyline rectangle(const Point &start, const Point &opposite);
+// A circle starts at the rim point. An ellipse uses the dragged box's half-axes.
+Polyline oval(const Point &center, const Point &handle, bool circle);
+Polyline smooth_freehand(const Polyline &raw, int percent);
+
 struct Layers {
     int    count;
     double first;

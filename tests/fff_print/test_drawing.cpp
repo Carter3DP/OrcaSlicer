@@ -75,3 +75,55 @@ TEST_CASE("A drawing checks line width, excluded regions and inter-layer travel"
     CHECK_THROWS_AS(Drawing::check_bounds(bed, {}, {}, 0.45, false), std::invalid_argument);
     CHECK_THROWS_AS(Drawing::check_bounds(bed, {}, {{p(5,0),p(5,0)}}, 0.45, false), std::invalid_argument);
 }
+
+TEST_CASE("Drawing tools build closed shapes from the drag without extra travel", "[Drawing]")
+{
+    const auto p = [](double x, double y) { return Point::new_scale(x, y); };
+    const Point start = p(12, 8), end = p(9, 4);
+    const Points corners{start, p(9, 8), end, p(12, 4), start};
+    CHECK(Drawing::rectangle(start, end).points == corners);
+    CHECK(Drawing::rectangle(start, p(12, 1)).points.empty());
+
+    const Polyline circle = Drawing::oval(start, end, true);
+    REQUIRE(circle.points.size() >= 17);
+    CHECK(circle.first_point() == end);
+    CHECK(circle.last_point() == end);
+    for (const Point &point : circle.points)
+        CHECK_THAT(point.distance_to(start), WithinAbs(start.distance_to(end), 1.));
+    const Polyline ellipse = Drawing::oval(start, end, false);
+    REQUIRE(ellipse.points.size() >= 17);
+    const size_t quarter = (ellipse.points.size() - 1) / 4;
+    CHECK(ellipse.first_point() == ellipse.last_point());
+    CHECK(ellipse.first_point() == p(15, 8));
+    CHECK(ellipse.points[quarter] == p(12, 12));
+    CHECK(ellipse.points[2 * quarter] == p(9, 8));
+    CHECK(ellipse.points[3 * quarter] == p(12, 4));
+    CHECK(Drawing::oval(start, start, true).points.empty());
+    CHECK(Drawing::oval(start, p(1, 8), false).points.empty());
+}
+
+TEST_CASE("Freehand smoothing softens corners without moving endpoints or losing the original", "[Drawing]")
+{
+    const auto p = [](double x, double y) { return Point::new_scale(x, y); };
+    const Polyline raw{p(0, 0), p(10, 0), p(10, 10)};
+    CHECK(Drawing::smooth_freehand(raw, 0).points == raw.points);
+    const auto light = Drawing::smooth_freehand(raw, 25);
+    const auto smooth = Drawing::smooth_freehand(raw, 100);
+    REQUIRE(smooth.points.size() > 3);
+    CHECK(smooth.first_point() == raw.first_point());
+    CHECK(smooth.last_point() == raw.last_point());
+    CHECK(smooth.length() < light.length());
+    CHECK(light.length() < raw.length());
+    CHECK(raw.points.size() == 3);
+    const Polyline closed{p(0, 0), p(10, 0), p(10, 10), p(0, 0)};
+    const auto loop = Drawing::smooth_freehand(closed, 100);
+    REQUIRE(loop.points.size() > 3);
+    CHECK(loop.first_point() == closed.first_point());
+    CHECK(loop.last_point() == closed.first_point());
+    for (size_t i = 1; i < loop.points.size(); ++i)
+        CHECK(loop.points[i] != loop.points[i - 1]);
+    const Polyline short_line{p(1, 1), p(1, 1.01)};
+    CHECK(Drawing::smooth_freehand(short_line, 100).points == short_line.points);
+    const Polyline jitter{p(0, 0), p(1, 0.03), p(2, -0.02), p(3, 0)};
+    CHECK(Drawing::smooth_freehand(jitter, 100).points.size() == 2);
+}

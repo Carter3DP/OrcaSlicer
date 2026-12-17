@@ -30,6 +30,7 @@
 #include <wx/panel.h>
 #include <wx/pen.h>
 #include <wx/sizer.h>
+#include <wx/slider.h>
 #include <wx/stattext.h>
 #include <wx/string.h>
 #include <wx/textctrl.h>
@@ -38,6 +39,7 @@
 #include <algorithm>
 #include <cmath>
 #include <exception>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -50,8 +52,30 @@ class DrawingDialog final : public DPIDialog
     const Polygon bed;
     const BoundingBox bounds;
     const std::vector<BedExcludeRegion> exclusions;
-    Polylines strokes;
+    enum class Tool { Freehand, Line, Polyline, Rectangle, Circle, Ellipse, Zoom };
+    Tool tool = Tool::Freehand;
+    std::vector<::Button *> tools;
+    wxStaticText *hint;
+    wxStaticText *zoom_label;
+    wxStaticText *smooth_label;
+    wxSlider *smoothing;
+
+    struct Stroke {
+        Polyline raw;
+        bool freehand;
+    };
+    std::vector<Stroke> originals;
+    Polylines strokes; // The same processed centerlines feed both previews and G-code.
     Polyline pending;
+    std::optional<Point> hover;
+    Point anchor;
+    double zoom = 1.;
+    Vec2d center;
+    bool panning = false;
+    bool middle_pan = false;
+    bool moved = false;
+    wxPoint pan_start;
+    Vec2d pan_center;
     wxPanel *canvas;
     wxPanel *preview;
     ::TextInput *height;
@@ -64,22 +88,54 @@ class DrawingDialog final : public DPIDialog
     double scale() const
     {
         const wxSize area = canvas->GetClientSize();
-        return std::max(1e-12, std::min(double(area.x - FromDIP(28)) / bounds.size().x(),
-                                       double(area.y - FromDIP(28)) / bounds.size().y()));
+        return zoom * std::max(1e-12, std::min(double(area.x - FromDIP(28)) / bounds.size().x(),
+                                              double(area.y - FromDIP(28)) / bounds.size().y()));
+    }
+
+    wxPoint midpoint() const
+    {
+        const wxSize area = canvas->GetClientSize();
+        return {area.x / 2, area.y / 2};
     }
 
     wxPoint screen(const Point &p) const
     {
-        const wxSize area = canvas->GetClientSize();
-        const Point delta = p - bounds.center();
-        return {area.x / 2 + int(std::round(delta.x() * scale())), area.y / 2 - int(std::round(delta.y() * scale()))};
+        const Vec2d d = (p.cast<double>() - center) * scale();
+        return midpoint() + wxPoint(int(std::round(d.x())), -int(std::round(d.y())));
+    }
+
+    Vec2d offset(const wxPoint &delta) const
+    {
+        return Vec2d(delta.x, -delta.y) / scale();
     }
 
     Point sample(const wxPoint &p) const
     {
-        const wxSize area = canvas->GetClientSize();
-        return bounds.center() + Point(coord_t(std::round((p.x - area.x / 2) / scale())),
-                                       coord_t(std::round((area.y / 2 - p.y) / scale())));
+        const Vec2d plate = center + offset(p - midpoint());
+        return Point(plate);
+    }
+
+    void refresh_view()
+    {
+        // Keep the center inside the bed's bounding box after a large drag.
+        center = center.cwiseMax(bounds.min.cast<double>()).cwiseMin(bounds.max.cast<double>());
+        zoom_label->SetLabel(wxString::Format("%.0f%%", zoom * 100.));
+        hover.reset();
+        canvas->Refresh();
+    }
+
+    void zoom_at(const wxPoint &cursor, double factor)
+    {
+        if (canvas->HasCapture())
+            return;
+        const wxPoint delta = cursor - midpoint();
+        const Vec2d fixed = center + offset(delta);
+        zoom = std::clamp(zoom * factor, 1., 32.);
+        if (zoom == 1.)
+            center = bounds.center().cast<double>();
+        else
+            center = fixed - offset(delta);
+        refresh_view();
     }
 
     double target() const
@@ -99,46 +155,158 @@ class DrawingDialog final : public DPIDialog
             summary->SetLabel(_L("Height outside printer or layer limits."));
             summary->Wrap(FromDIP(205));
         }
-        buttons->GetButtonFromIndex(0)->Enable(!strokes.empty());
-        buttons->GetButtonFromIndex(1)->Enable(!strokes.empty() && strokes.back().points.size() > 2 &&
-                                              strokes.back().first_point() != strokes.back().last_point());
-        buttons->GetButtonFromIndex(2)->Enable(!strokes.empty());
-        buttons->GetButtonFromIndex(3)->Enable(!strokes.empty() && plan.has_value());
+        const bool editing = tool == Tool::Polyline && !pending.points.empty();
+        buttons->GetButtonFromIndex(0)->Enable(editing || !strokes.empty());
+        const Polyline *last = editing ? &pending : (originals.empty() ? nullptr : &originals.back().raw);
+        buttons->GetButtonFromIndex(1)->Enable(last && last->points.size() > 2 && last->first_point() != last->last_point());
+        buttons->GetButtonFromIndex(2)->Enable(editing || !strokes.empty());
+        buttons->GetButtonFromIndex(3)->Enable((!strokes.empty() || pending.points.size() > 1) && plan.has_value());
         canvas->Refresh();
         preview->Refresh();
     }
 
-    void cancel_stroke()
+    Polyline processed(const Stroke &stroke) const
     {
-        pending.points.clear();
+        return stroke.freehand ? Drawing::smooth_freehand(stroke.raw, smoothing->GetValue()) : stroke.raw;
+    }
+
+    void rebuild()
+    {
+        smooth_label->SetLabel(wxString::Format("%d%%", smoothing->GetValue()));
+        for (size_t i = 0; i < originals.size(); ++i)
+            if (originals[i].freehand)
+                strokes[i] = processed(originals[i]);
+        update();
+    }
+
+    void release()
+    {
+        panning = false;
         if (canvas->HasCapture())
             canvas->ReleaseMouse();
-        canvas->Refresh();
+    }
+
+    void cancel_stroke()
+    {
+        pending = Polyline();
+        hover.reset();
+        release();
+        update();
+    }
+
+    void finish_stroke()
+    {
+        if (pending.points.size() > 1) {
+            originals.push_back({std::move(pending), tool == Tool::Freehand});
+            strokes.push_back(processed(originals.back()));
+        }
+        cancel_stroke();
+    }
+
+    void select_tool(Tool next)
+    {
+        if (tool != next && tool == Tool::Polyline)
+            finish_stroke();
+        tool = next;
+        for (size_t i = 0; i < tools.size(); ++i) {
+            tools[i]->SetStyle(Tool(i) == tool ? ButtonStyle::Confirm : ButtonStyle::Regular, ButtonType::Window);
+            tools[i]->Refresh();
+        }
+        canvas->SetCursor(wxCursor(tool == Tool::Zoom ? wxCURSOR_HAND : wxCURSOR_CROSS));
+        switch (tool) {
+        case Tool::Freehand:  hint->SetLabel(_L("Drag to draw a freehand stroke.")); break;
+        case Tool::Line:      hint->SetLabel(_L("Drag from the start of the line to its end.")); break;
+        case Tool::Polyline:  hint->SetLabel(_L("Click each point. Right-click or press Enter to finish.")); break;
+        case Tool::Rectangle: hint->SetLabel(_L("Drag between opposite corners.")); break;
+        case Tool::Circle:    hint->SetLabel(_L("Drag from the center to the starting point on the circle.")); break;
+        case Tool::Ellipse:   hint->SetLabel(_L("Drag from the center to a corner of the bounding box.")); break;
+        case Tool::Zoom:      hint->SetLabel(_L("Click to zoom in, right-click to zoom out, or drag to pan.")); break;
+        }
+        Layout();
     }
 
     void record(wxMouseEvent &event)
     {
-        const Point p = sample(event.GetPosition());
+        const wxPoint mouse = event.GetPosition();
+        if (panning) {
+            const bool done = middle_pan ? event.MiddleUp() : event.LeftUp();
+            if (!done && !(middle_pan ? event.MiddleIsDown() : event.LeftIsDown())) {
+                release();
+                return;
+            }
+            const wxPoint delta = mouse - pan_start;
+            moved = moved || std::abs(delta.x) + std::abs(delta.y) >= FromDIP(3);
+            if (moved && zoom > 1.) {
+                center = pan_center - offset(delta);
+                refresh_view();
+            }
+            if (done) {
+                release();
+                if (!moved && !middle_pan)
+                    zoom_at(mouse, 2.);
+            }
+            return;
+        }
+        if (event.MiddleDown() || (tool == Tool::Zoom && event.LeftDown())) {
+            if (canvas->HasCapture())
+                return;
+            panning = true;
+            middle_pan = event.MiddleDown();
+            moved = false;
+            pan_start = mouse;
+            pan_center = center;
+            canvas->CaptureMouse();
+            return;
+        }
+        if (event.RightDown()) {
+            if (tool == Tool::Zoom)
+                zoom_at(mouse, 0.5);
+            else if (tool == Tool::Polyline)
+                finish_stroke();
+            else
+                cancel_stroke();
+            return;
+        }
+        const Point p = sample(mouse);
         position->SetLabel(wxString::Format("X %.2f   Y %.2f mm", unscale_(p.x()), unscale_(p.y())));
-        if (event.LeftDown() && pending.points.empty() && bed.contains(p)) {
-            if (!canvas->HasCapture())
-                canvas->CaptureMouse();
-            pending.points.push_back(p);
-        } else if (!pending.points.empty()) {
+        if (tool == Tool::Zoom)
+            return;
+        if (tool == Tool::Polyline) {
+            hover.reset();
+            if (bed.contains(p)) {
+                if (event.LeftDown()) {
+                    canvas->SetFocus();
+                    pending.append(p);
+                    update();
+                } else if (!pending.points.empty())
+                    hover = p;
+            }
+            canvas->Refresh();
+            return;
+        }
+        if (event.LeftDown() && !canvas->HasCapture() && bed.contains(p)) {
+            canvas->CaptureMouse();
+            anchor = p;
+            pending.append(p);
+        } else if (canvas->HasCapture()) {
             if ((!event.LeftIsDown() && !event.LeftUp()) || !bed.contains(p)) {
                 cancel_stroke();
                 return;
             }
-            if (pending.last_point() != p)
-                pending.points.push_back(p);
+            switch (tool) {
+            case Tool::Freehand:  pending.append(p); break;
+            case Tool::Line:      pending = anchor == p ? Polyline() : Polyline{anchor, p}; break;
+            case Tool::Rectangle: pending = Drawing::rectangle(anchor, p); break;
+            case Tool::Circle:
+            case Tool::Ellipse:   pending = Drawing::oval(anchor, p, tool == Tool::Circle); break;
+            default: break;
+            }
             if (event.LeftUp()) {
-                if (pending.points.size() > 1)
-                    strokes.push_back(std::move(pending));
-                cancel_stroke();
-                update();
+                finish_stroke();
+                return;
             }
         }
-        if (!pending.points.empty())
+        if (canvas->HasCapture())
             canvas->Refresh();
     }
 
@@ -160,12 +328,15 @@ class DrawingDialog final : public DPIDialog
             polygon(region.polygon, wxColour("#FFD9D2"));
 
         // Fade out very fine grid spacing on large-format printers.
-        double grid = scale_(10.);
+        double grid = scale_(1.);
         while (grid * scale() < FromDIP(15))
             grid *= 2.;
         dc.SetPen(wxPen(StateColor::darkModeColorFor(wxColour("#BAC4C9")), FromDIP(2)));
-        for (double x = std::ceil(bounds.min.x() / grid) * grid; x <= bounds.max.x(); x += grid)
-            for (double y = std::ceil(bounds.min.y() / grid) * grid; y <= bounds.max.y(); y += grid) {
+        const wxSize area = canvas->GetClientSize();
+        const Point lo = sample({0, area.y});
+        const Point hi = sample({area.x, 0});
+        for (double x = std::ceil(std::max(lo.x(), bounds.min.x()) / grid) * grid; x <= std::min(hi.x(), bounds.max.x()); x += grid)
+            for (double y = std::ceil(std::max(lo.y(), bounds.min.y()) / grid) * grid; y <= std::min(hi.y(), bounds.max.y()); y += grid) {
                 const Point p{coord_t(x), coord_t(y)};
                 if (bed.contains(p))
                     dc.DrawPoint(screen(p));
@@ -185,6 +356,10 @@ class DrawingDialog final : public DPIDialog
             draw(line);
         if (!pending.points.empty())
             draw(pending);
+        if (hover && !pending.points.empty()) {
+            dc.SetPen(wxPen(ink, FromDIP(1), wxPENSTYLE_SHORT_DASH));
+            dc.DrawLine(screen(pending.last_point()), screen(*hover));
+        }
     }
 
     void paint_preview()
@@ -237,6 +412,8 @@ class DrawingDialog final : public DPIDialog
     void on_dpi_changed(const wxRect &) override
     {
         height->Rescale();
+        for (auto *button : tools)
+            button->Rescale();
         canvas->SetMinSize(FromDIP(wxSize(370, 370)));
         preview->SetMinSize(FromDIP(wxSize(210, 145)));
         GetSizer()->SetSizeHints(this);
@@ -264,6 +441,31 @@ public:
         auto *row = new wxBoxSizer(wxHORIZONTAL);
         auto *column = new wxBoxSizer(wxVERTICAL);
         const int gap = FromDIP(12);
+        center = bounds.center().cast<double>();
+        auto *toolbar = new wxBoxSizer(wxHORIZONTAL);
+        auto add_button = [&](const wxString &label) {
+            auto *button = new ::Button(this, label);
+            button->SetStyle(ButtonStyle::Regular, ButtonType::Window);
+            toolbar->Add(button, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(4));
+            return button;
+        };
+        for (const auto &label : {_L("Freehand"), _L("Line"), _L("Polyline"), _L("Rectangle"),
+                                  _L("Circle"), _L("Ellipse"), _L("Zoom")}) {
+            const auto next = Tool(tools.size());
+            auto *button = add_button(label);
+            tools.push_back(button);
+            button->Bind(wxEVT_BUTTON, [this, next](wxCommandEvent &) { select_tool(next); });
+        }
+        toolbar->AddStretchSpacer();
+        add_button("-")->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { zoom_at(midpoint(), 0.5); });
+        zoom_label = new wxStaticText(this, wxID_ANY, "100%", wxDefaultPosition, FromDIP(wxSize(58, -1)),
+                                      wxALIGN_CENTER_HORIZONTAL | wxST_NO_AUTORESIZE);
+        toolbar->Add(zoom_label, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(4));
+        add_button("+")->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { zoom_at(midpoint(), 2.); });
+        add_button(_L("Fit"))->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { zoom_at(midpoint(), 0.); });
+        root->Add(toolbar, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, gap);
+        hint = new wxStaticText(this, wxID_ANY, _L("Drag to draw a freehand stroke."), wxDefaultPosition, wxDefaultSize, wxST_NO_AUTORESIZE);
+        root->Add(hint, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, gap);
         canvas = new wxPanel(this);
         preview = new wxPanel(this);
         for (auto *panel : {canvas, preview}) {
@@ -279,18 +481,39 @@ public:
         canvas->Bind(wxEVT_LEFT_DOWN, &DrawingDialog::record, this);
         canvas->Bind(wxEVT_MOTION, &DrawingDialog::record, this);
         canvas->Bind(wxEVT_LEFT_UP, &DrawingDialog::record, this);
-        canvas->Bind(wxEVT_MOUSE_CAPTURE_LOST, [this](wxMouseCaptureLostEvent &) { pending.points.clear(); canvas->Refresh(); });
+        canvas->Bind(wxEVT_MIDDLE_DOWN, &DrawingDialog::record, this);
+        canvas->Bind(wxEVT_MIDDLE_UP, &DrawingDialog::record, this);
+        canvas->Bind(wxEVT_RIGHT_DOWN, &DrawingDialog::record, this);
+        canvas->Bind(wxEVT_MOUSEWHEEL, [this](wxMouseEvent &e) {
+            if (e.GetWheelDelta() > 0)
+                zoom_at(e.GetPosition(), std::pow(1.25, double(e.GetWheelRotation()) / e.GetWheelDelta()));
+        });
+        canvas->Bind(wxEVT_MOUSE_CAPTURE_LOST, [this](wxMouseCaptureLostEvent &) { cancel_stroke(); });
         Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent &e) { cancel_stroke(); e.Skip(); });
         Bind(wxEVT_CHAR_HOOK, [this](wxKeyEvent &e) {
-            if (e.GetKeyCode() == WXK_ESCAPE && !pending.points.empty())
+            if (e.GetKeyCode() == WXK_ESCAPE && (!pending.points.empty() || canvas->HasCapture()))
                 cancel_stroke();
+            else if (tool == Tool::Polyline && !pending.points.empty() && wxWindow::FindFocus() != height->GetTextCtrl() &&
+                     (e.GetKeyCode() == WXK_RETURN || e.GetKeyCode() == WXK_NUMPAD_ENTER))
+                finish_stroke();
             else
                 e.Skip();
         });
 
-        auto *instructions = new wxStaticText(this, wxID_ANY, _L("Drag to draw on the plate. Dots mark starts. Dashed lines show travel. Strokes repeat in order on every layer."));
+        auto *instructions = new wxStaticText(this, wxID_ANY, _L("Scroll to zoom. Drag with the middle button to pan. Dots mark starts and dashed lines show travel."));
         instructions->Wrap(FromDIP(210));
         column->Add(instructions, 0, wxBOTTOM, gap);
+        auto *smooth_row = new wxBoxSizer(wxHORIZONTAL);
+        smooth_row->Add(new wxStaticText(this, wxID_ANY, _L("Freehand smoothing")), 0, wxALIGN_CENTER_VERTICAL);
+        smooth_row->AddStretchSpacer();
+        smooth_label = new wxStaticText(this, wxID_ANY, "0%", wxDefaultPosition, FromDIP(wxSize(48, -1)),
+                                        wxALIGN_RIGHT | wxST_NO_AUTORESIZE);
+        smooth_row->Add(smooth_label, 0, wxALIGN_CENTER_VERTICAL);
+        column->Add(smooth_row, 0, wxEXPAND);
+        smoothing = new wxSlider(this, wxID_ANY, 0, 0, 100);
+        smoothing->SetToolTip(_L("Adjust all freehand strokes. Set to zero to restore the original points."));
+        smoothing->Bind(wxEVT_SLIDER, [this](wxCommandEvent &) { rebuild(); });
+        column->Add(smoothing, 0, wxEXPAND | wxBOTTOM, gap);
         position = new wxStaticText(this, wxID_ANY, "X -    Y -", wxDefaultPosition, FromDIP(wxSize(210, -1)), wxST_NO_AUTORESIZE);
         column->Add(position, 0, wxBOTTOM, gap);
         column->Add(new wxStaticText(this, wxID_ANY, _L("Total height")), 0, wxBOTTOM, FromDIP(4));
@@ -308,22 +531,42 @@ public:
         buttons = new DialogButtons(this, {L("Undo stroke"), L("Close stroke"), L("Clear"), L("Export G-code"), "Cancel"},
                                     _L("Export G-code"), 3);
         buttons->GetButtonFromIndex(0)->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) {
-            if (!strokes.empty())
+            if (tool == Tool::Polyline && !pending.points.empty()) {
+                pending.points.pop_back();
+                hover.reset();
+                update();
+            } else if (!originals.empty()) {
+                originals.pop_back();
                 strokes.pop_back();
-            update();
+                update();
+            }
         });
         buttons->GetButtonFromIndex(1)->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) {
-            if (strokes.empty())
-                return;
-            auto &line = strokes.back();
-            line.points.push_back(line.first_point());
-            update();
+            if (tool == Tool::Polyline && !pending.points.empty())
+                finish_stroke();
+            if (!originals.empty()) {
+                auto &line = originals.back().raw;
+                const Point start = line.first_point();
+                line.append(start);
+                strokes.back() = processed(originals.back());
+                update();
+            }
         });
-        buttons->GetButtonFromIndex(2)->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { strokes.clear(); update(); });
-        buttons->GetButtonFromIndex(3)->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { save(); });
+        buttons->GetButtonFromIndex(2)->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) {
+            originals.clear();
+            strokes.clear();
+            cancel_stroke();
+        });
+        buttons->GetButtonFromIndex(3)->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) {
+            if (tool == Tool::Polyline)
+                finish_stroke();
+            if (!strokes.empty())
+                save();
+        });
         buttons->GetCANCEL()->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { cancel_stroke(); EndModal(wxID_CANCEL); });
         height->GetTextCtrl()->Bind(wxEVT_TEXT, [this](wxCommandEvent &e) { update(); e.Skip(); });
         root->Add(buttons, 0, wxEXPAND);
+        select_tool(Tool::Freehand);
         SetSizerAndFit(root);
         update();
         wxGetApp().UpdateDlgDarkUI(this);

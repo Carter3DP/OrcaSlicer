@@ -28,6 +28,74 @@
 
 namespace Slic3r::Drawing {
 
+Polyline rectangle(const Point &start, const Point &opposite)
+{
+    if (start.x() == opposite.x() || start.y() == opposite.y())
+        return {};
+    return {start, Point(opposite.x(), start.y()), opposite, Point(start.x(), opposite.y()), start};
+}
+
+Polyline oval(const Point &center, const Point &handle, bool circle)
+{
+    const Vec2d delta = (handle - center).cast<double>();
+    const double rx = circle ? delta.norm() : std::abs(delta.x());
+    const double ry = circle ? rx : std::abs(delta.y());
+    if (rx == 0. || ry == 0.)
+        return {};
+
+    // A multiple of four includes all ellipse extrema. Bound chord error by
+    // 0.02 mm for normal beds, with a ceiling for exceptionally large machines.
+    const double angle = std::atan2(delta.y(), delta.x());
+    const double step = std::acos(std::max(0., 1. - scale_(0.02) / std::max(rx, ry)));
+    const int count = 4 * int(std::clamp(std::ceil(PI / (4. * step)), 4., 1024.));
+    Polyline line;
+    line.points.reserve(count + 1);
+    for (int i = 0; i < count; ++i) {
+        const double t = (circle ? angle : 0.) + 2. * PI * i / count;
+        line.append(Point(center.x() + rx * std::cos(t), center.y() + ry * std::sin(t)));
+    }
+    line.points.push_back(line.first_point());
+    return line;
+}
+
+Polyline smooth_freehand(const Polyline &raw, int percent)
+{
+    if (percent <= 0 || raw.points.size() < 3)
+        return raw;
+    const double strength = std::min(percent, 100) / 100.;
+    Polyline path = raw;
+    // Filter tiny hand movements in plate units, independent of zoom. Never
+    // simplify a small closed stroke down to a point or an out-and-back line.
+    path.simplify(scale_(0.12 * strength));
+    if (path.points.size() < 2 || (raw.first_point() == raw.last_point() && path.points.size() < 4))
+        return raw;
+
+    // Replace each corner with a quadratic Bezier. Limit the trim to half of
+    // either adjacent segment so neighboring curves cannot cross on that edge.
+    Polyline result;
+    result.append(path.first_point());
+    for (size_t i = 1; i + 1 < path.points.size(); ++i) {
+        const Vec2d vertex = path.points[i].cast<double>();
+        const Vec2d a = path.points[i - 1].cast<double>() - vertex;
+        const Vec2d b = path.points[i + 1].cast<double>() - vertex;
+        const double trim = strength * std::min({scale_(3.), a.norm() * 0.5, b.norm() * 0.5});
+        if (trim < scale_(0.01) || a.dot(b) > 0.98 * a.norm() * b.norm()) {
+            result.append(path.points[i]);
+            continue;
+        }
+        const Vec2d u = a.normalized() * trim;
+        const Vec2d v = b.normalized() * trim;
+        const int steps = std::max(2, int(std::ceil(std::sqrt(trim / scale_(0.04)))));
+        for (int j = 0; j <= steps; ++j) {
+            const double t = double(j) / steps;
+            const Vec2d p = vertex + (1. - t) * (1. - t) * u + t * t * v;
+            result.append(Point(p));
+        }
+    }
+    result.append(path.last_point());
+    return result;
+}
+
 // Preserve the first layer where possible. Spread the remainder over all
 // subsequent layers instead of leaving a thin sliver at the top.
 std::optional<Layers> plan_layers(double height, double first, double nominal, double minimum,
