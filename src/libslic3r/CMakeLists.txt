@@ -452,6 +452,8 @@ set(lisbslic3r_sources
     PrintConfigCardinality.cpp
     PrintConfigCardinality.hpp
     Print.cpp
+    Drawing.cpp
+    Drawing.hpp
     Print.hpp
     PrintObject.cpp
     PrintObjectSlice.cpp

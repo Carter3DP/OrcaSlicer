@@ -1,4 +1,5 @@
 #include "MainFrame.hpp"
+#include "DrawingDialog.hpp"
 #include "ToolbarCustomizeDialog.hpp"
 #include "slic3r/plugin/host/PluginPages.hpp"
 
@@ -3233,6 +3234,9 @@ void MainFrame::init_menubar_as_editor()
         append_shortcut_item(fileMenu, Shortcut::NewProject, true, _L("New Project"), _L("Start a new project"),
             [this](wxCommandEvent&) { if (m_plater) m_plater->new_project(); }, "", nullptr,
             [this](){return can_start_new_project(); }, this);
+        append_menu_item(fileMenu, wxID_ANY, _L("Drawing mode") + dots, _L("Draw ordered paths and repeat them up to a chosen height"),
+            [this](wxCommandEvent&) { show_drawing_dialog(this); }, "", nullptr,
+            [this]() { return m_plater && m_plater->printer_technology() == ptFFF && !m_plater->is_slicing_any(); }, this);
         // Open Project
 
 #ifndef __APPLE__

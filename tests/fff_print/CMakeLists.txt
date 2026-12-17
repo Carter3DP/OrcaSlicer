@@ -8,6 +8,8 @@ add_executable(${_TEST_NAME}_tests
 	test_calib.cpp
 	test_conflict_checker.cpp
 	test_cooling.cpp
+	test_drawing.cpp
+	test_drawing_export.cpp
 	test_extrusion_entity.cpp
 	test_extrusion_processor.cpp
 	test_exclusion_volumes.cpp
