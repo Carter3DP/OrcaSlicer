@@ -1,0 +1,88 @@
+name: Drawing mode portable Windows x64
+
+on:
+  push:
+    branches: [feat/drawing-mode]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: drawing-portable-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cache:
+    runs-on: windows-latest
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+      hit: ${{ steps.lookup.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: deps
+      - id: key
+        run: |
+          "key=windows-x64-clang-cache-orcaslicer_deps-build-${{ hashFiles('deps/**') }}" >> $env:GITHUB_OUTPUT
+      - id: lookup
+        uses: actions/cache/restore@v6
+        with:
+          key: ${{ steps.key.outputs.key }}
+          path: ${{ github.workspace }}/deps/build/OrcaSlicer_dep
+          lookup-only: true
+
+  dependencies:
+    needs: cache
+    if: needs.cache.outputs.hit != 'true'
+    uses: ./.github/workflows/build_deps.yml
+    with:
+      os: windows-latest
+      arch: x64
+      compiler: clang
+      cache-key: ${{ needs.cache.outputs.key }}
+      cache-path: deps/build/OrcaSlicer_dep
+      valid-cache: false
+      build-deps-only: true
+
+  portable:
+    needs: [cache, dependencies]
+    if: >-
+      !cancelled() && needs.cache.result == 'success' &&
+      (needs.cache.outputs.hit == 'true' || needs.dependencies.result == 'success')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@v6
+        with:
+          key: ${{ needs.cache.outputs.key }}
+          path: ${{ github.workspace }}/deps/build/OrcaSlicer_dep
+          fail-on-cache-miss: true
+      - uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: '~4.3.0'
+      - uses: microsoft/setup-msbuild@v3
+      - name: Build and stage OrcaSlicer
+        run: |
+          $deps = "$env:GITHUB_WORKSPACE/deps/build".Replace('\', '/')
+          .\build_win.bat -s --tests -i --arch x64 --build-dir build --deps-dir $deps -l -x
+      - name: Run drawing and G-code tests
+        run: .\build\tests\fff_print\Release\fff_print_tests.exe '[Drawing]'
+      - name: Prepare printer presets
+        shell: cmd
+        run: scripts\build_preset_cache.bat build "build\OrcaSlicer\resources\profiles"
+      - name: Check portable files
+        working-directory: build/OrcaSlicer
+        run: |
+          foreach ($file in 'orca-slicer.exe', '*.dll', 'resources/profiles/*.opc') {
+            if (!(Test-Path $file -PathType Leaf)) { throw "Missing $file" }
+          }
+      - name: Upload portable ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          name: OrcaSlicer-Drawing-Windows-x64-portable
+          path: build/OrcaSlicer/
+          if-no-files-found: error
+          retention-days: 30
